@@ -56,8 +56,12 @@ export const loadJSONs = ({url = window.location.pathname, search = window.locat
   return async (dispatch, getState) => {
     const { tree, controls } = getState();
     let oldSidebarOpen = null;
+    let oldFocus = null;
+    let oldSelectedNode = null;
     if (tree.loaded) {
       oldSidebarOpen = controls.sidebarOpen;
+      oldFocus = controls.focus;
+      oldSelectedNode = controls.selectedNode;
       dispatch({type: types.DATA_INVALID}); // "resets" state
     }
     const query = queryString.parse(search);
@@ -71,7 +75,7 @@ export const loadJSONs = ({url = window.location.pathname, search = window.locat
       try {
         mainDataset.fetchMain();
         if (secondDataset) secondDataset.fetchMain();
-        await dispatchCleanStart(dispatch, mainDataset, secondDataset, query, null, oldSidebarOpen);
+        await dispatchCleanStart(dispatch, mainDataset, secondDataset, query, null, oldSidebarOpen, oldFocus, oldSelectedNode);
       } catch (err) {
         const msg = `Couldn't load JSONs for ${mainDataset.name} ${secondDataset ? `and/or ${secondDataset.name}` : ''}`;
         handleFetchErrors(err, dispatch, msg);
@@ -161,6 +165,21 @@ function dispatchStateValidationWarnings(dispatch, warnings) {
     });
   }
 
+  if (warnings.selectedNodeCleared) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    messages.push({
+      message: `选中节点已清除`,
+      details: `由于切换了数据集，之前选中的节点 "${nodeName}" 已被清除`
+    });
+  }
+
+  if (warnings.focusChanged) {
+    messages.push({
+      message: `聚焦模式已变更`,
+      details: `由于筛选条件已清空，聚焦模式已被关闭`
+    });
+  }
+
   if (messages.length > 0) {
     const combinedMessage = messages.map((m) => m.message).join("; ");
     const combinedDetails = messages.map((m) => m.details).join("\n\n");
@@ -174,7 +193,7 @@ function dispatchStateValidationWarnings(dispatch, warnings) {
 /**
  * Dispatch the action which will result in Auspice displaying the dataset(s).
  */
-async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks, oldSidebarOpen = null) {
+async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks, oldSidebarOpen = null, oldFocus = null, oldSelectedNode = null) {
   const json = await main.main;
   const measurementsData = main.measurements ? (await main.measurements) : undefined;
   const secondTreeDataset = second ? (await second.main) : undefined;
@@ -193,6 +212,25 @@ async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks
 
   if (oldSidebarOpen !== null && !query.sidebar) {
     stateResult.controls.sidebarOpen = oldSidebarOpen;
+  }
+
+  if (oldFocus !== null && !query.focus) {
+    const hasValidFilters = Object.keys(stateResult.controls.filters).length > 0;
+    if (hasValidFilters || oldFocus === "selected") {
+      stateResult.controls.focus = oldFocus;
+      query.focus = oldFocus;
+    } else if (stateResult.warnings) {
+      stateResult.warnings.focusChanged = true;
+      stateResult.warnings.originalFocus = oldFocus;
+      stateResult.warnings.newFocus = stateResult.controls.focus;
+    }
+  }
+
+  if (oldSelectedNode !== null) {
+    if (stateResult.warnings) {
+      stateResult.warnings.selectedNodeCleared = true;
+      stateResult.warnings.originalSelectedNode = oldSelectedNode;
+    }
   }
 
   dispatch({
