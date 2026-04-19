@@ -54,8 +54,10 @@ export const loadSecondTree = (secondTreeUrl, firstTreeUrl) => async (dispatch, 
 
 export const loadJSONs = ({url = window.location.pathname, search = window.location.search} = {}) => {
   return async (dispatch, getState) => {
-    const { tree } = getState();
+    const { tree, controls } = getState();
+    let oldSidebarOpen = null;
     if (tree.loaded) {
+      oldSidebarOpen = controls.sidebarOpen;
       dispatch({type: types.DATA_INVALID}); // "resets" state
     }
     const query = queryString.parse(search);
@@ -69,7 +71,7 @@ export const loadJSONs = ({url = window.location.pathname, search = window.locat
       try {
         mainDataset.fetchMain();
         if (secondDataset) secondDataset.fetchMain();
-        await dispatchCleanStart(dispatch, mainDataset, secondDataset, query);
+        await dispatchCleanStart(dispatch, mainDataset, secondDataset, query, null, oldSidebarOpen);
       } catch (err) {
         const msg = `Couldn't load JSONs for ${mainDataset.name} ${secondDataset ? `and/or ${secondDataset.name}` : ''}`;
         handleFetchErrors(err, dispatch, msg);
@@ -114,28 +116,92 @@ function narrativeFetchingErrorNotification(err) {
   });
 }
 
+function dispatchStateValidationWarnings(dispatch, warnings) {
+  if (!warnings) return;
+
+  const messages = [];
+
+  if (warnings.colorByChanged) {
+    messages.push({
+      message: `颜色选择已变更`,
+      details: `颜色设置 "${warnings.originalColorBy}" 在当前数据集中不可用，已自动切换为 "${warnings.newColorBy}"`
+    });
+  }
+
+  if (warnings.geoResolutionChanged) {
+    messages.push({
+      message: `地理分辨率已变更`,
+      details: `地理分辨率 "${warnings.originalGeoResolution}" 在当前数据集中不可用，已自动切换为 "${warnings.newGeoResolution}"`
+    });
+  }
+
+  if (warnings.filtersRemoved.length > 0) {
+    const filterNames = warnings.filtersRemoved.join(", ");
+    messages.push({
+      message: `筛选条件已移除`,
+      details: `以下筛选条件在当前数据集中不可用，已被移除: ${filterNames}`
+    });
+  }
+
+  if (warnings.filtersModified.length > 0) {
+    const modifiedFilters = warnings.filtersModified.map((f) => {
+      const removedValues = f.removedValues.join(", ");
+      return `${f.traitName} (已移除: ${removedValues})`;
+    }).join("; ");
+    messages.push({
+      message: `筛选条件已调整`,
+      details: `部分筛选值在当前数据集中不可用，已被调整: ${modifiedFilters}`
+    });
+  }
+
+  if (warnings.allFiltersRemoved) {
+    messages.push({
+      message: `所有筛选条件已清除`,
+      details: `所有之前设置的筛选条件在当前数据集中都不可用，已被全部清除`
+    });
+  }
+
+  if (messages.length > 0) {
+    const combinedMessage = messages.map((m) => m.message).join("; ");
+    const combinedDetails = messages.map((m) => m.details).join("\n\n");
+    dispatch(warningNotification({
+      message: combinedMessage,
+      details: combinedDetails
+    }));
+  }
+}
+
 /**
  * Dispatch the action which will result in Auspice displaying the dataset(s).
  */
-async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks) {
+async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks, oldSidebarOpen = null) {
   const json = await main.main;
   const measurementsData = main.measurements ? (await main.measurements) : undefined;
   const secondTreeDataset = second ? (await second.main) : undefined;
   const pathnameShouldBe = second ? `${main.pathname}:${second.pathname}` : main.pathname;
+  
+  const stateResult = createStateFromQueryOrJSONs({
+    json,
+    measurementsData,
+    secondTreeDataset,
+    query,
+    narrativeBlocks,
+    mainTreeName: main.pathname,
+    secondTreeName: second ? second.pathname : null,
+    dispatch
+  });
+
+  if (oldSidebarOpen !== null && !query.sidebar) {
+    stateResult.controls.sidebarOpen = oldSidebarOpen;
+  }
+
   dispatch({
     type: types.CLEAN_START,
     pathnameShouldBe: narrativeBlocks ? undefined : pathnameShouldBe,
-    ...createStateFromQueryOrJSONs({
-      json,
-      measurementsData,
-      secondTreeDataset,
-      query,
-      narrativeBlocks,
-      mainTreeName: main.pathname,
-      secondTreeName: second ? second.pathname : null,
-      dispatch
-    })
+    ...stateResult
   });
+
+  dispatchStateValidationWarnings(dispatch, stateResult.warnings);
 }
 
 async function loadNarrative(dispatch, url, query) {
