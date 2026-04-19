@@ -1,6 +1,6 @@
 import queryString from "query-string";
 import * as types from "./types";
-import { getServerAddress } from "../util/globals";
+import { getServerAddress, strainSymbol } from "../util/globals";
 import { goTo404 } from "./navigation";
 import { createStateFromQueryOrJSONs, createTreeTooState, getNarrativePageFromQuery } from "./recomputeReduxState";
 import { loadFrequencies } from "./frequencies";
@@ -123,17 +123,42 @@ function narrativeFetchingErrorNotification(err) {
 function dispatchStateValidationWarnings(dispatch, warnings) {
   if (!warnings) return;
 
-  const messages = [];
+  const infoMessages = [];
+  const warningMessages = [];
+
+  if (warnings.selectedNodeRestored) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    infoMessages.push({
+      message: `选中节点已恢复`,
+      details: `节点 "${nodeName}" 在新数据集中找到，已自动恢复选中状态`
+    });
+  }
+
+  if (warnings.selectedNodeNotFound) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    warningMessages.push({
+      message: `选中节点未找到`,
+      details: `节点 "${nodeName}" 在新数据集中不存在，选中状态已被清除`
+    });
+  }
+
+  if (warnings.selectedNodeCleared) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    warningMessages.push({
+      message: `选中节点已清除`,
+      details: `由于切换了数据集，之前选中的分支节点 "${nodeName}" 已被清除（分支节点无法在不同数据集间恢复）`
+    });
+  }
 
   if (warnings.colorByChanged) {
-    messages.push({
+    warningMessages.push({
       message: `颜色选择已变更`,
       details: `颜色设置 "${warnings.originalColorBy}" 在当前数据集中不可用，已自动切换为 "${warnings.newColorBy}"`
     });
   }
 
   if (warnings.geoResolutionChanged) {
-    messages.push({
+    warningMessages.push({
       message: `地理分辨率已变更`,
       details: `地理分辨率 "${warnings.originalGeoResolution}" 在当前数据集中不可用，已自动切换为 "${warnings.newGeoResolution}"`
     });
@@ -141,7 +166,7 @@ function dispatchStateValidationWarnings(dispatch, warnings) {
 
   if (warnings.filtersRemoved.length > 0) {
     const filterNames = warnings.filtersRemoved.join(", ");
-    messages.push({
+    warningMessages.push({
       message: `筛选条件已移除`,
       details: `以下筛选条件在当前数据集中不可用，已被移除: ${filterNames}`
     });
@@ -152,37 +177,31 @@ function dispatchStateValidationWarnings(dispatch, warnings) {
       const removedValues = f.removedValues.join(", ");
       return `${f.traitName} (已移除: ${removedValues})`;
     }).join("; ");
-    messages.push({
+    warningMessages.push({
       message: `筛选条件已调整`,
       details: `部分筛选值在当前数据集中不可用，已被调整: ${modifiedFilters}`
     });
   }
 
   if (warnings.allFiltersRemoved) {
-    messages.push({
+    warningMessages.push({
       message: `所有筛选条件已清除`,
       details: `所有之前设置的筛选条件在当前数据集中都不可用，已被全部清除`
     });
   }
 
-  if (warnings.selectedNodeCleared) {
-    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
-    messages.push({
-      message: `选中节点已清除`,
-      details: `由于切换了数据集，之前选中的节点 "${nodeName}" 已被清除`
-    });
+  if (infoMessages.length > 0) {
+    const combinedMessage = infoMessages.map((m) => m.message).join("; ");
+    const combinedDetails = infoMessages.map((m) => m.details).join("\n\n");
+    dispatch(warningNotification({
+      message: combinedMessage,
+      details: combinedDetails
+    }));
   }
 
-  if (warnings.focusChanged) {
-    messages.push({
-      message: `聚焦模式已变更`,
-      details: `由于筛选条件已清空，聚焦模式已被关闭`
-    });
-  }
-
-  if (messages.length > 0) {
-    const combinedMessage = messages.map((m) => m.message).join("; ");
-    const combinedDetails = messages.map((m) => m.details).join("\n\n");
+  if (warningMessages.length > 0) {
+    const combinedMessage = warningMessages.map((m) => m.message).join("; ");
+    const combinedDetails = warningMessages.map((m) => m.details).join("\n\n");
     dispatch(warningNotification({
       message: combinedMessage,
       details: combinedDetails
@@ -215,21 +234,55 @@ async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks
   }
 
   if (oldFocus !== null && !query.focus) {
-    const hasValidFilters = Object.keys(stateResult.controls.filters).length > 0;
-    if (hasValidFilters || oldFocus === "selected") {
-      stateResult.controls.focus = oldFocus;
-      query.focus = oldFocus;
-    } else if (stateResult.warnings) {
-      stateResult.warnings.focusChanged = true;
-      stateResult.warnings.originalFocus = oldFocus;
-      stateResult.warnings.newFocus = stateResult.controls.focus;
-    }
+    stateResult.controls.focus = oldFocus;
+    query.focus = oldFocus;
   }
 
   if (oldSelectedNode !== null) {
-    if (stateResult.warnings) {
-      stateResult.warnings.selectedNodeCleared = true;
-      stateResult.warnings.originalSelectedNode = oldSelectedNode;
+    const nodeName = oldSelectedNode.name;
+    
+    if (oldSelectedNode.isBranch) {
+      if (stateResult.warnings) {
+        stateResult.warnings.selectedNodeCleared = true;
+        stateResult.warnings.originalSelectedNode = oldSelectedNode;
+      }
+    } else {
+      const targetTree = oldSelectedNode.treeId === "treeToo" && stateResult.treeToo ? 
+        stateResult.treeToo : stateResult.tree;
+      
+      if (targetTree && targetTree.nodes) {
+        let foundIdx = -1;
+        for (let i = 0; i < targetTree.nodes.length; i++) {
+          if (targetTree.nodes[i].name === nodeName) {
+            foundIdx = i;
+            break;
+          }
+        }
+        
+        if (foundIdx >= 0) {
+          const existingFilterInfo = (stateResult.controls.filters?.[strainSymbol]||[]).find((info) => info.value === nodeName);
+          const existingFilterState = existingFilterInfo === undefined ? null :
+            existingFilterInfo.active ? 'active' : 'inactive';
+          
+          stateResult.controls.selectedNode = {
+            name: nodeName,
+            idx: foundIdx,
+            existingFilterState,
+            isBranch: false,
+            treeId: oldSelectedNode.treeId === "treeToo" && stateResult.treeToo ? "treeToo" : "tree"
+          };
+          
+          if (stateResult.warnings) {
+            stateResult.warnings.selectedNodeRestored = true;
+            stateResult.warnings.originalSelectedNode = oldSelectedNode;
+          }
+        } else {
+          if (stateResult.warnings) {
+            stateResult.warnings.selectedNodeNotFound = true;
+            stateResult.warnings.originalSelectedNode = oldSelectedNode;
+          }
+        }
+      }
     }
   }
 

@@ -37,6 +37,8 @@ export const createEmptyStateValidationWarnings = () => ({
   otherChanges: [],
   allFiltersRemoved: false,
   selectedNodeCleared: false,
+  selectedNodeRestored: false,
+  selectedNodeNotFound: false,
   originalSelectedNode: null,
   focusChanged: false,
   originalFocus: null,
