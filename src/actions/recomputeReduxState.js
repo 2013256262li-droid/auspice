@@ -25,6 +25,26 @@ import { strainSymbolUrlString } from "../middleware/changeURL";
 import { combineMeasurementsControlsAndQuery, encodeMeasurementColorBy, loadMeasurements } from "./measurements";
 import { processStreams, labelStreamMembership, availableStreamLabelKeys } from "../util/treeStreams";
 
+export const createEmptyStateValidationWarnings = () => ({
+  colorByChanged: false,
+  originalColorBy: null,
+  newColorBy: null,
+  filtersRemoved: [],
+  filtersModified: [],
+  geoResolutionChanged: false,
+  originalGeoResolution: null,
+  newGeoResolution: null,
+  otherChanges: [],
+  allFiltersRemoved: false,
+  selectedNodeCleared: false,
+  selectedNodeRestored: false,
+  selectedNodeNotFound: false,
+  originalSelectedNode: null,
+  focusChanged: false,
+  originalFocus: null,
+  newFocus: null
+});
+
 export const doesColorByHaveConfidence = (controlsState, colorBy) =>
   controlsState.coloringsPresentOnTreeWithConfidence.has(colorBy);
 
@@ -503,13 +523,14 @@ const modifyControlsStateViaTree = (state, tree, treeToo, metadata) => {
   return state;
 };
 
-const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, viewingNarrative) => {
+const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, viewingNarrative, warnings) => {
   /* want to check that the (currently set) colorBy (state.colorBy) is valid,
    * and fall-back to an available colorBy if not
    */
   if (!metadata.colorings) {
     metadata.colorings = {};
   }
+  const originalColorBy = state.colorBy;
   const fallBackToDefaultColorBy = () => {
     const availableNonGenotypeColorBys = Object.keys(metadata.colorings)
       .filter((colorKey) => colorKey !== "gt");
@@ -532,6 +553,11 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
       state.defaults.colorBy = "none";
     }
     delete query.c;
+    if (warnings && originalColorBy !== state.colorBy) {
+      warnings.colorByChanged = true;
+      warnings.originalColorBy = originalColorBy;
+      warnings.newColorBy = state.colorBy;
+    }
   };
   if (isColorByGenotype(state.colorBy)) {
     /* Check that the genotype is valid (and so are all positions) with the current data */
@@ -549,6 +575,11 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
           `Color-by has been changed to ${encoded}.`)
           query.c = encoded;
           state.colorBy = encoded
+          if (warnings && originalColorBy !== state.colorBy) {
+            warnings.colorByChanged = true;
+            warnings.originalColorBy = originalColorBy;
+            warnings.newColorBy = state.colorBy;
+          }
         }
       }
     }
@@ -592,6 +623,7 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
   if (metadata.geoResolutions) {
     const availableGeoResultions = metadata.geoResolutions.map((i) => i.key);
     if (availableGeoResultions.indexOf(state["geoResolution"]) === -1) {
+      const originalGeoResolution = state.geoResolution;
       /* fallbacks: JSON defined default, then hardcoded default, then any available */
       if (metadata.displayDefaults && metadata.displayDefaults.geoResolution && availableGeoResultions.indexOf(metadata.displayDefaults.geoResolution) !== -1) {
         state.geoResolution = metadata.displayDefaults.geoResolution;
@@ -602,6 +634,11 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
       }
       console.error("Error detected. Setting geoResolution to ", state.geoResolution);
       delete query.r; // no-op if query.r doesn't exist
+      if (warnings && originalGeoResolution !== state.geoResolution) {
+        warnings.geoResolutionChanged = true;
+        warnings.originalGeoResolution = originalGeoResolution;
+        warnings.newGeoResolution = state.geoResolution;
+      }
     }
   }
 
@@ -687,6 +724,8 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
     (traitName === genotypeSymbol) ? 'gt' :
       `f_${traitName}`;
 
+  const originalFilters = cloneDeep(state.filters);
+
   for (const traitName of Reflect.ownKeys(state.filters)) {
     /* delete empty filters, e.g. "?f_country" or "?f_country=" */
     if (!state.filters[traitName].length) {
@@ -698,6 +737,9 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
     if (!Object.keys(tree.totalStateCounts).includes(traitName) && traitName!==strainSymbol && traitName!==genotypeSymbol) {
       delete state.filters[traitName];
       delete query[_queryKey(traitName)];
+      if (warnings) {
+        warnings.filtersRemoved.push(traitName);
+      }
       continue
     }
     /* delete filter values (e.g. USA, Oceania) which aren't valid, i.e. observed on the tree */
@@ -715,12 +757,25 @@ const checkAndCorrectErrorsInState = (state, metadata, genomeMap, query, tree, v
     if (validTraitValues.length===0) {
       delete state.filters[traitName];
       delete query[_queryKey(traitName)];
+      if (warnings) {
+        warnings.filtersRemoved.push(traitName);
+      }
     } else if (traitValues.length !== validTraitValues.length) {
+      const removedValues = traitValues.filter((v) => !validTraitValues.includes(v));
       state.filters[traitName] = validTraitValues.map((value) => ({value, active: true}));
       query[_queryKey(traitName)] = traitName === genotypeSymbol ?
         encodeGenotypeFilters(state.filters[traitName]) :
         validTraitValues.join(",");
+      if (warnings) {
+        warnings.filtersModified.push({
+          traitName,
+          removedValues
+        });
+      }
     }
+  }
+  if (warnings && Object.keys(originalFilters).length > 0 && Object.keys(state.filters).length === 0) {
+    warnings.allFiltersRemoved = true;
   }
   /* Also remove any traitNames from the footer-displayed filters if they're not present on the tree */
   state.filtersInFooter = state.filtersInFooter.filter((traitName) => traitName in tree.totalStateCounts);
@@ -966,9 +1021,17 @@ export const createStateFromQueryOrJSONs = ({
   mainTreeName = false,
   secondTreeName = false,
   query,
-  dispatch
+  dispatch,
+  preserveSidebarOpen = false /* whether to preserve sidebarOpen from oldState (if not specified in URL) */
 }) => {
   let tree, treeToo, entropy, controls, metadata, narrative, frequencies, measurements;
+  const warnings = createEmptyStateValidationWarnings();
+
+  let oldSidebarOpen = null;
+  if (oldState && preserveSidebarOpen && !query.sidebar) {
+    oldSidebarOpen = oldState.controls.sidebarOpen;
+  }
+
   /* first task is to create metadata, entropy, controls & tree partial state */
   if (json) {
     /* create metadata state */
@@ -1104,7 +1167,11 @@ export const createStateFromQueryOrJSONs = ({
   const stateCountAttrs = gatherTraitNames(tree.nodes, metadata.colorings);
   tree.totalStateCounts = countTraitsAcrossTree(tree.nodes, stateCountAttrs, false, true);
 
-  controls = checkAndCorrectErrorsInState(controls, metadata, entropy.genomeMap, query, tree, viewingNarrative); /* must run last */
+  controls = checkAndCorrectErrorsInState(controls, metadata, entropy.genomeMap, query, tree, viewingNarrative, warnings); /* must run last */
+
+  if (oldSidebarOpen !== null && !query.sidebar) {
+    controls.sidebarOpen = oldSidebarOpen;
+  }
 
 
   /* calculate colours if loading from JSONs or if the query demands change */
@@ -1209,7 +1276,7 @@ export const createStateFromQueryOrJSONs = ({
   /* if narratives then switch the query back to ?n=<SLIDE> for display */
   if (narrativeBlocks) query = {n: narrativeSlideIdx};
 
-  return {tree, treeToo, metadata, entropy, controls, narrative, frequencies, measurements, query};
+  return {tree, treeToo, metadata, entropy, controls, narrative, frequencies, measurements, query, warnings};
 };
 
 export const createTreeTooState = ({

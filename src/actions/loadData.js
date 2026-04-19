@@ -1,6 +1,6 @@
 import queryString from "query-string";
 import * as types from "./types";
-import { getServerAddress } from "../util/globals";
+import { getServerAddress, strainSymbol } from "../util/globals";
 import { goTo404 } from "./navigation";
 import { createStateFromQueryOrJSONs, createTreeTooState, getNarrativePageFromQuery } from "./recomputeReduxState";
 import { loadFrequencies } from "./frequencies";
@@ -54,8 +54,14 @@ export const loadSecondTree = (secondTreeUrl, firstTreeUrl) => async (dispatch, 
 
 export const loadJSONs = ({url = window.location.pathname, search = window.location.search} = {}) => {
   return async (dispatch, getState) => {
-    const { tree } = getState();
+    const { tree, controls } = getState();
+    let oldSidebarOpen = null;
+    let oldFocus = null;
+    let oldSelectedNode = null;
     if (tree.loaded) {
+      oldSidebarOpen = controls.sidebarOpen;
+      oldFocus = controls.focus;
+      oldSelectedNode = controls.selectedNode;
       dispatch({type: types.DATA_INVALID}); // "resets" state
     }
     const query = queryString.parse(search);
@@ -69,7 +75,7 @@ export const loadJSONs = ({url = window.location.pathname, search = window.locat
       try {
         mainDataset.fetchMain();
         if (secondDataset) secondDataset.fetchMain();
-        await dispatchCleanStart(dispatch, mainDataset, secondDataset, query);
+        await dispatchCleanStart(dispatch, mainDataset, secondDataset, query, null, oldSidebarOpen, oldFocus, oldSelectedNode);
       } catch (err) {
         const msg = `Couldn't load JSONs for ${mainDataset.name} ${secondDataset ? `and/or ${secondDataset.name}` : ''}`;
         handleFetchErrors(err, dispatch, msg);
@@ -114,28 +120,179 @@ function narrativeFetchingErrorNotification(err) {
   });
 }
 
+function dispatchStateValidationWarnings(dispatch, warnings) {
+  if (!warnings) return;
+
+  const infoMessages = [];
+  const warningMessages = [];
+
+  if (warnings.selectedNodeRestored) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    infoMessages.push({
+      message: `选中节点已恢复`,
+      details: `节点 "${nodeName}" 在新数据集中找到，已自动恢复选中状态`
+    });
+  }
+
+  if (warnings.selectedNodeNotFound) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    warningMessages.push({
+      message: `选中节点未找到`,
+      details: `节点 "${nodeName}" 在新数据集中不存在，选中状态已被清除`
+    });
+  }
+
+  if (warnings.selectedNodeCleared) {
+    const nodeName = warnings.originalSelectedNode?.name || "某个节点";
+    warningMessages.push({
+      message: `选中节点已清除`,
+      details: `由于切换了数据集，之前选中的分支节点 "${nodeName}" 已被清除（分支节点无法在不同数据集间恢复）`
+    });
+  }
+
+  if (warnings.colorByChanged) {
+    warningMessages.push({
+      message: `颜色选择已变更`,
+      details: `颜色设置 "${warnings.originalColorBy}" 在当前数据集中不可用，已自动切换为 "${warnings.newColorBy}"`
+    });
+  }
+
+  if (warnings.geoResolutionChanged) {
+    warningMessages.push({
+      message: `地理分辨率已变更`,
+      details: `地理分辨率 "${warnings.originalGeoResolution}" 在当前数据集中不可用，已自动切换为 "${warnings.newGeoResolution}"`
+    });
+  }
+
+  if (warnings.filtersRemoved.length > 0) {
+    const filterNames = warnings.filtersRemoved.join(", ");
+    warningMessages.push({
+      message: `筛选条件已移除`,
+      details: `以下筛选条件在当前数据集中不可用，已被移除: ${filterNames}`
+    });
+  }
+
+  if (warnings.filtersModified.length > 0) {
+    const modifiedFilters = warnings.filtersModified.map((f) => {
+      const removedValues = f.removedValues.join(", ");
+      return `${f.traitName} (已移除: ${removedValues})`;
+    }).join("; ");
+    warningMessages.push({
+      message: `筛选条件已调整`,
+      details: `部分筛选值在当前数据集中不可用，已被调整: ${modifiedFilters}`
+    });
+  }
+
+  if (warnings.allFiltersRemoved) {
+    warningMessages.push({
+      message: `所有筛选条件已清除`,
+      details: `所有之前设置的筛选条件在当前数据集中都不可用，已被全部清除`
+    });
+  }
+
+  if (infoMessages.length > 0) {
+    const combinedMessage = infoMessages.map((m) => m.message).join("; ");
+    const combinedDetails = infoMessages.map((m) => m.details).join("\n\n");
+    dispatch(warningNotification({
+      message: combinedMessage,
+      details: combinedDetails
+    }));
+  }
+
+  if (warningMessages.length > 0) {
+    const combinedMessage = warningMessages.map((m) => m.message).join("; ");
+    const combinedDetails = warningMessages.map((m) => m.details).join("\n\n");
+    dispatch(warningNotification({
+      message: combinedMessage,
+      details: combinedDetails
+    }));
+  }
+}
+
 /**
  * Dispatch the action which will result in Auspice displaying the dataset(s).
  */
-async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks) {
+async function dispatchCleanStart(dispatch, main, second, query, narrativeBlocks, oldSidebarOpen = null, oldFocus = null, oldSelectedNode = null) {
   const json = await main.main;
   const measurementsData = main.measurements ? (await main.measurements) : undefined;
   const secondTreeDataset = second ? (await second.main) : undefined;
   const pathnameShouldBe = second ? `${main.pathname}:${second.pathname}` : main.pathname;
+  
+  const stateResult = createStateFromQueryOrJSONs({
+    json,
+    measurementsData,
+    secondTreeDataset,
+    query,
+    narrativeBlocks,
+    mainTreeName: main.pathname,
+    secondTreeName: second ? second.pathname : null,
+    dispatch
+  });
+
+  if (oldSidebarOpen !== null && !query.sidebar) {
+    stateResult.controls.sidebarOpen = oldSidebarOpen;
+  }
+
+  if (oldFocus !== null && !query.focus) {
+    stateResult.controls.focus = oldFocus;
+    query.focus = oldFocus;
+  }
+
+  if (oldSelectedNode !== null) {
+    const nodeName = oldSelectedNode.name;
+    
+    if (oldSelectedNode.isBranch) {
+      if (stateResult.warnings) {
+        stateResult.warnings.selectedNodeCleared = true;
+        stateResult.warnings.originalSelectedNode = oldSelectedNode;
+      }
+    } else {
+      const targetTree = oldSelectedNode.treeId === "treeToo" && stateResult.treeToo ? 
+        stateResult.treeToo : stateResult.tree;
+      
+      if (targetTree && targetTree.nodes) {
+        let foundIdx = -1;
+        for (let i = 0; i < targetTree.nodes.length; i++) {
+          if (targetTree.nodes[i].name === nodeName) {
+            foundIdx = i;
+            break;
+          }
+        }
+        
+        if (foundIdx >= 0) {
+          const existingFilterInfo = (stateResult.controls.filters?.[strainSymbol]||[]).find((info) => info.value === nodeName);
+          const existingFilterState = existingFilterInfo === undefined ? null :
+            existingFilterInfo.active ? 'active' : 'inactive';
+          
+          stateResult.controls.selectedNode = {
+            name: nodeName,
+            idx: foundIdx,
+            existingFilterState,
+            isBranch: false,
+            treeId: oldSelectedNode.treeId === "treeToo" && stateResult.treeToo ? "treeToo" : "tree"
+          };
+          
+          if (stateResult.warnings) {
+            stateResult.warnings.selectedNodeRestored = true;
+            stateResult.warnings.originalSelectedNode = oldSelectedNode;
+          }
+        } else {
+          if (stateResult.warnings) {
+            stateResult.warnings.selectedNodeNotFound = true;
+            stateResult.warnings.originalSelectedNode = oldSelectedNode;
+          }
+        }
+      }
+    }
+  }
+
   dispatch({
     type: types.CLEAN_START,
     pathnameShouldBe: narrativeBlocks ? undefined : pathnameShouldBe,
-    ...createStateFromQueryOrJSONs({
-      json,
-      measurementsData,
-      secondTreeDataset,
-      query,
-      narrativeBlocks,
-      mainTreeName: main.pathname,
-      secondTreeName: second ? second.pathname : null,
-      dispatch
-    })
+    ...stateResult
   });
+
+  dispatchStateValidationWarnings(dispatch, stateResult.warnings);
 }
 
 async function loadNarrative(dispatch, url, query) {
