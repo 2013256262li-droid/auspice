@@ -35,7 +35,12 @@ export const createEmptyStateValidationWarnings = () => ({
   originalGeoResolution: null,
   newGeoResolution: null,
   otherChanges: [],
-  allFiltersRemoved: false
+  allFiltersRemoved: false,
+  selectedNodeCleared: false,
+  originalSelectedNode: null,
+  focusChanged: false,
+  originalFocus: null,
+  newFocus: null
 });
 
 export const doesColorByHaveConfidence = (controlsState, colorBy) =>
